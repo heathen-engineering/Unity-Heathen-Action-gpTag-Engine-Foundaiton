@@ -88,7 +88,7 @@ namespace Heathen.HATE
 
         // Abilities store (HATE-Spec §8) + the ability-def table + the activation request queue.
         private bool _hasAbilities;
-        private GameplayTag _abilitiesStore, _abEntityIndexCol, _abTagCol, _abCooldownCol, _abChargesCol;
+        private GameplayTag _abilitiesStore, _abEntityIndexCol, _abTagCol, _abCooldownCol, _abChargesCol, _abChargeMeterCol;
         private readonly Dictionary<ulong, HateAbilityDef> _abilityDefs = new Dictionary<ulong, HateAbilityDef>();
         private readonly List<(EntityId caster, GameplayTag ability, HateTargetInput input)> _activations
             = new List<(EntityId, GameplayTag, HateTargetInput)>();
@@ -206,11 +206,13 @@ namespace Heathen.HATE
                 _abTagCol = HateReserved.AbilityTag;
                 _abCooldownCol = HateReserved.AbilityCooldown;
                 _abChargesCol = HateReserved.AbilityCharges;
+                _abChargeMeterCol = HateReserved.AbilityChargeMeter;
                 var cols = new List<HateAttribute>
                 {
                     new HateAttribute(_abTagCol, DataLensValueType.UInt64),
                     new HateAttribute(_abCooldownCol, DataLensValueType.Float),
                     new HateAttribute(_abChargesCol, DataLensValueType.Int32),
+                    new HateAttribute(_abChargeMeterCol, DataLensValueType.Float),   // the "heat" meter (0 when unused)
                 };
                 AppendUnique(cols, schema.AbilityAttributes);
                 BuildTall(new HateTallStore(_abilitiesStore, schema.AbilitiesCapacity, cols.ToArray()));
@@ -1328,8 +1330,22 @@ namespace Heathen.HATE
             view.Set<ulong>(r, _abTagCol, (ulong)abilityTag);
             view.Set<float>(r, _abCooldownCol, 0f);
             view.Set<int>(r, _abChargesCol, charges);
+            // Seed the charge meter at its start value (0 when the ability has no meter, so the column is inert).
+            view.Set<float>(r, _abChargeMeterCol,
+                _abilityDefs.TryGetValue((ulong)abilityTag, out HateAbilityDef mdef) && mdef.HasChargeMeter ? (float)mdef.ChargeStart : 0f);
             view.SetState(r, ViewRowState.New);
             view.Commit();
+        }
+
+        /// <summary>The current charge-meter value of a granted ability (0 if it has no meter or is not granted).
+        /// The "heat"/"focus" reading a HUD or gate reads.</summary>
+        public float GetAbilityChargeMeter(EntityId entity, GameplayTag abilityTag)
+        {
+            if (!_hasAbilities) return 0f;
+            DataLensView view = GetTallInsertView(_abilitiesStore);
+            view.Refresh();
+            int row = FindAbilityRow(view, entity.Index, (ulong)abilityTag);
+            return row < 0 ? 0f : view.Get<float>(row, _abChargeMeterCol);
         }
 
         /// <summary>True if the entity has the ability granted.</summary>
@@ -1380,6 +1396,88 @@ namespace Heathen.HATE
             if (dirty) view.Commit();
         }
 
+        // Charge-meter gate (the "heat" mechanic): if the ability has a meter, activation may only proceed when
+        // applying the per-use change keeps the meter within [min, max]. On success `next` is the value to write.
+        private bool ChargeMeterOk(DataLensView view, int row, HateAbilityDef def, out float next)
+        {
+            next = 0f;
+            if (!def.HasChargeMeter) return true;
+            next = view.Get<float>(row, _abChargeMeterCol) + (float)def.ChargeChange;
+            return next <= (float)def.ChargeMax && next >= (float)def.ChargeMin;
+        }
+
+        // Attribute-change affordability (the "Ability Attribute Change" cost gate): every negative delta must be
+        // affordable on the activator (>= its magnitude), so the whole set applies atomically. Gains never gate.
+        private bool AttributeChangesAffordable(EntityId who, HateAbilityDef def)
+        {
+            if (def.AttributeChanges == null) return true;
+            for (int i = 0; i < def.AttributeChanges.Count; i++)
+            {
+                (GameplayTag attr, double delta) = def.AttributeChanges[i];
+                if (delta < 0 && GetAttribute(who, attr) < -delta) return false;
+            }
+            return true;
+        }
+
+        // Apply the attribute changes to the activator after the gates pass. The trait's shape clamp keeps each in range.
+        private void ApplyAttributeChanges(EntityId who, HateAbilityDef def)
+        {
+            if (def.AttributeChanges == null) return;
+            for (int i = 0; i < def.AttributeChanges.Count; i++)
+            {
+                (GameplayTag attr, double delta) = def.AttributeChanges[i];
+                SetAttribute(who, attr, GetAttribute(who, attr) + delta);
+            }
+        }
+
+        // Category cooldown/charge gate (a pool shared through a Trait-attribute counter on the activator): a
+        // category cooldown blocks while its counter is above 0; a category charge blocks while its counter is
+        // below the per-use amount.
+        private bool CategoryGatesOk(EntityId who, HateAbilityDef def)
+        {
+            if (def.CategoryCooldownCounter.IsValid && GetAttribute(who, def.CategoryCooldownCounter) > 0) return false;
+            if (def.CategoryChargeCounter.IsValid && GetAttribute(who, def.CategoryChargeCounter) < def.CategoryChargeAmount) return false;
+            return true;
+        }
+
+        // Stamp/spend the category counters on the activator after the gates pass: a category cooldown is set to its
+        // duration (the trait pipeline ticks it back down); a category charge is decremented by its per-use amount.
+        private void ApplyCategoryCosts(EntityId who, HateAbilityDef def)
+        {
+            if (def.CategoryCooldownCounter.IsValid)
+                SetAttribute(who, def.CategoryCooldownCounter, def.CategoryCooldownDuration);
+            if (def.CategoryChargeCounter.IsValid)
+                SetAttribute(who, def.CategoryChargeCounter, GetAttribute(who, def.CategoryChargeCounter) - def.CategoryChargeAmount);
+        }
+
+        /// <summary>
+        /// Advance ability charge meters (charge-time) by <paramref name="dt"/>: each ability with a non-zero regen
+        /// moves its meter by <c>regen * dt</c>, clamped to its [min, max]. A managed pass (per-ability def, by tag),
+        /// mirroring <see cref="RechargeAbilities"/>. The game calls this each tick alongside <see cref="TickCooldowns"/>.
+        /// </summary>
+        public void TickAbilityMeters(double dt)
+        {
+            if (!_hasAbilities) return;
+            DataLensView view = GetTallInsertView(_abilitiesStore);
+            view.Refresh();
+            int n = view.RowCount;
+            bool dirty = false;
+            for (int i = 0; i < n; i++)
+            {
+                if (!_abilityDefs.TryGetValue(view.Get<ulong>(i, _abTagCol), out HateAbilityDef def)) continue;
+                if (!def.HasChargeMeter || def.ChargeRegen == 0) continue;
+                float cur = view.Get<float>(i, _abChargeMeterCol);
+                float next = cur + (float)(def.ChargeRegen * dt);
+                if (next > (float)def.ChargeMax) next = (float)def.ChargeMax;
+                if (next < (float)def.ChargeMin) next = (float)def.ChargeMin;
+                if (next == cur) continue;
+                view.Set<float>(i, _abChargeMeterCol, next);
+                view.SetState(i, ViewRowState.Modified);
+                dirty = true;
+            }
+            if (dirty) view.Commit();
+        }
+
         /// <summary>Activate an ability with no supplied targets — hits the ability's mode-resolved set
         /// (the caster for a self-targeted ability, else the caster as the default supplied target).</summary>
         public bool Activate(EntityId caster, GameplayTag abilityTag)
@@ -1406,6 +1504,7 @@ namespace Heathen.HATE
             int row = FindAbilityRow(view, caster.Index, (ulong)abilityTag);
             if (row < 0) return false;                                   // not granted
             if (view.Get<int>(row, _abChargesCol) < 1) return false;      // no charges available
+            if (!ChargeMeterOk(view, row, def, out float nextMeter)) return false;  // heat/charge meter would leave [min,max]
             // Resolve who pays the cost (§8.1). Default source mode is the caster, so a plain ability is unchanged.
             EntityId[] sources = ResolveSources(caster, def.SourceMode, input);
 
@@ -1417,6 +1516,8 @@ namespace Heathen.HATE
                 for (int i = 0; i < def.Requirements.Length; i++)         // eligibility Conditions (§8): all must hold
                     if (!CasterMeets(sources[s], def.Requirements[i])) return false;
             }
+            if (!AttributeChangesAffordable(caster, def)) return false;    // an attribute-change cost is unaffordable
+            if (!CategoryGatesOk(caster, def)) return false;              // a category cooldown/charge blocks this
 
             // Consume a charge. Start the recharge timer only if it is idle (a charge just left a full stack);
             // an in-flight recharge keeps running, so remaining charges fire while the stack refills.
@@ -1424,6 +1525,7 @@ namespace Heathen.HATE
             view.Set<int>(row, _abChargesCol, remaining);
             if (view.Get<float>(row, _abCooldownCol) <= 0f && remaining < def.MaxCharges)
                 view.Set<float>(row, _abCooldownCol, (float)def.Cooldown);
+            if (def.HasChargeMeter) view.Set<float>(row, _abChargeMeterCol, nextMeter);  // apply the per-use meter change
             view.SetState(row, ViewRowState.Modified);
             view.Commit();
 
@@ -1435,6 +1537,8 @@ namespace Heathen.HATE
                     SetAttribute(sources[s], def.CostResource, GetAttribute(sources[s], def.CostResource) - def.CostAmount);
                 foreach (GameplayTag e in def.SourceEffects) ApplyInstant(sources[s], e);
             }
+            ApplyAttributeChanges(caster, def);   // instant attribute deltas on the activator (costs + gains)
+            ApplyCategoryCosts(caster, def);      // stamp category cooldown / spend category charge
 
             // Targeting (HATE mechanism): apply the result effects to every resolved target. Cost + charge are paid
             // once per activation, not per target.
@@ -1464,6 +1568,9 @@ namespace Heathen.HATE
             int row = FindAbilityRow(view, onEntity.Index, (ulong)abilityTag);
             if (row < 0) return false;                               // not granted
             if (view.Get<int>(row, _abChargesCol) < 1) return false; // no charges
+            if (!ChargeMeterOk(view, row, def, out float nextMeter)) return false;  // heat/charge meter would leave [min,max]
+            if (!AttributeChangesAffordable(onEntity, def)) return false;           // an attribute-change cost is unaffordable
+            if (!CategoryGatesOk(onEntity, def)) return false;                     // a category cooldown/charge blocks this
 
             // Eligibility predicate over the activator's flashed state. Advance the world stream through it (even on
             // failure) so activations stay deterministic and reproducible.
@@ -1488,8 +1595,12 @@ namespace Heathen.HATE
             view.Set<int>(row, _abChargesCol, remaining);
             if (view.Get<float>(row, _abCooldownCol) <= 0f && remaining < def.MaxCharges)
                 view.Set<float>(row, _abCooldownCol, (float)def.Cooldown);
+            if (def.HasChargeMeter) view.Set<float>(row, _abChargeMeterCol, nextMeter);  // apply the per-use meter change
             view.SetState(row, ViewRowState.Modified);
             view.Commit();
+
+            ApplyAttributeChanges(onEntity, def);   // instant attribute deltas on the activator (costs + gains)
+            ApplyCategoryCosts(onEntity, def);      // stamp category cooldown / spend category charge
 
             // Run the Action (cost -> Sources, result -> Targets, forks, events); instigator = the caster.
             if (def.Action != null)

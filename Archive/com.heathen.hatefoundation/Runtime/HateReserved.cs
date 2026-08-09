@@ -24,5 +24,8 @@ namespace Heathen.HATE
         public static readonly GameplayTag AbilityCooldown = GameplayTag.FromName("HATE.Ability.Cooldown");
         /// <summary>The ability's remaining charges.</summary>
         public static readonly GameplayTag AbilityCharges = GameplayTag.FromName("HATE.Ability.Charges");
+        /// <summary>The ability's charge meter (float): a per-ability-row resource (e.g. "heat") that a per-use
+        /// change moves and a charge-time regen refills, gated within [min, max] at activation.</summary>
+        public static readonly GameplayTag AbilityChargeMeter = GameplayTag.FromName("HATE.Ability.ChargeMeter");
     }
 }
