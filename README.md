@@ -10,7 +10,7 @@
 # Heathen Attribute [gameplay]Tag Engine (HATE) Foundation
 
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)
-![Maintained](https://img.shields.io/badge/Maintained%3F-yes-green?style=flat-square)
+[![Maintained](https://img.shields.io/badge/Maintained-On%20Codeberg-brightgreen?style=flat-square)](https://codeberg.org/Heathen-Engineering/Unity-Attribute-Tag-Engine-Foundation)
 ![Unity](https://img.shields.io/badge/Unity-2021.3%20%2B-%23313131?style=flat-square&logo=unity&logoColor=white)
 [![Dependency](https://img.shields.io/badge/Built_on-DataLens%20%2B%20GameplayTags-lightgrey?style=flat-square)](https://github.com/heathen-engineering/Unity-DataLens-Foundation)
 
